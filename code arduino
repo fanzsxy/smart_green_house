@@ -1,0 +1,1068 @@
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <PubSubClient.h>
+#include <ArduinoJson.h>
+#include <DHT.h>
+#include <time.h>
+#include <Preferences.h>
+
+#include <Firebase_ESP_Client.h>
+#include "addons/TokenHelper.h"
+#include "addons/RTDBHelper.h"
+
+// ================= WIFI =================
+const char* WIFI_SSID = "MASGA 1";
+const char* WIFI_PASS = "MASGA1@123";
+
+// ================= MQTT HIVEMQ =================
+const char* MQTT_SERVER = "c467969441934bb2a133ae5e267feca0.s1.eu.hivemq.cloud";
+const int MQTT_PORT = 8883;
+const char* MQTT_USER = "fanfans";
+const char* MQTT_PASS = "Polije123";
+
+const char* TOPIC_SENSOR = "greenhouse/sensors";
+const char* TOPIC_SETTINGS = "greenhouse/settings";
+const char* TOPIC_SCHEDULES = "greenhouse/schedules";
+const char* TOPIC_ACTUATOR_HISTORY = "greenhouse/actuator_history";
+
+// ================= FIREBASE =================
+// GANTI DENGAN WEB API KEY FIREBASE KAMU
+#define FIREBASE_API_KEY "ISI_API_KEY_FIREBASE_KAMU"
+
+#define FIREBASE_DATABASE_URL "https://smart-green-house-63f11-default-rtdb.asia-southeast1.firebasedatabase.app/"
+
+FirebaseData fbdo;
+FirebaseAuth auth;
+FirebaseConfig config;
+
+bool firebaseReady = false;
+
+// ================= PREFERENCES =================
+Preferences prefs;
+
+// ================= PIN ESP32 DEVKIT V1 =================
+#define DHTPIN 4
+#define DHTTYPE DHT22
+
+#define SOIL_PIN_1 34
+#define SOIL_PIN_2 35
+#define LDR_PIN 32
+
+#define TRIG_PIN 12
+#define ECHO_PIN 14
+
+#define RELAY_POMPA 25
+#define RELAY_KIPAS 26
+#define RELAY_KIPAS2 33
+#define RELAY_LAMPU 27
+
+#define RELAY_ON LOW
+#define RELAY_OFF HIGH
+
+WiFiClientSecure espClient;
+PubSubClient client(espClient);
+DHT dht(DHTPIN, DHTTYPE);
+
+// ================= SETTINGS =================
+bool powerSystem = true;
+String mode = "Otomatis";
+
+int startTanah = 20;
+int stopTanah = 60;
+int startSuhu = 25;
+int stopSuhu = 20;
+int startLux = 1020;
+int stopLux = 6098;
+
+bool manualPompa = false;
+bool manualKipas = false;
+bool manualKipas2 = false;
+bool manualLampu = false;
+
+// ================= STATUS AKTUATOR =================
+bool pompaStatus = false;
+bool kipasStatus = false;
+bool kipas2Status = false;
+bool lampuStatus = false;
+
+// ================= SENSOR VALUE =================
+float suhu = 0;
+float lembab = 0;
+
+int tanahPercent1 = 0;
+int tanahPercent2 = 0;
+int tanahPercent = 0;
+
+int cahayaValue = 0;
+float tinggiAir = 0;
+
+// ================= SCHEDULE =================
+struct ScheduleItem {
+  String name;
+  String actuator;
+  String startTime;
+  String endTime;
+  int days[7];
+  int dayCount;
+  bool enabled;
+};
+
+ScheduleItem schedules[20];
+int scheduleCount = 0;
+
+// ================= TIMER =================
+unsigned long lastSensorPublish = 0;
+unsigned long lastControlCheck = 0;
+unsigned long lastWiFiCheck = 0;
+unsigned long lastMqttCheck = 0;
+
+const unsigned long SENSOR_INTERVAL = 5000;
+const unsigned long CONTROL_INTERVAL = 1000;
+const unsigned long WIFI_CHECK_INTERVAL = 10000;
+const unsigned long MQTT_CHECK_INTERVAL = 5000;
+
+// ================= NTP =================
+const char* ntpServer = "pool.ntp.org";
+const long gmtOffset_sec = 7 * 3600;
+const int daylightOffset_sec = 0;
+
+// ===================================================
+// SETUP
+// ===================================================
+void setup() {
+  Serial.begin(115200);
+
+  pinMode(RELAY_POMPA, OUTPUT);
+  pinMode(RELAY_KIPAS, OUTPUT);
+  pinMode(RELAY_KIPAS2, OUTPUT);
+  pinMode(RELAY_LAMPU, OUTPUT);
+
+  digitalWrite(RELAY_POMPA, RELAY_OFF);
+  digitalWrite(RELAY_KIPAS, RELAY_OFF);
+  digitalWrite(RELAY_KIPAS2, RELAY_OFF);
+  digitalWrite(RELAY_LAMPU, RELAY_OFF);
+
+  pinMode(TRIG_PIN, OUTPUT);
+  pinMode(ECHO_PIN, INPUT);
+
+  dht.begin();
+
+  loadSettingsFromMemory();
+  loadSchedulesFromMemory();
+
+  connectWiFiNonBlocking();
+
+  if (WiFi.status() == WL_CONNECTED) {
+    configTime(gmtOffset_sec, daylightOffset_sec, ntpServer);
+    setupFirebase();
+  }
+
+  espClient.setInsecure();
+
+  client.setServer(MQTT_SERVER, MQTT_PORT);
+  client.setBufferSize(4096);
+  client.setCallback(callback);
+
+  if (WiFi.status() == WL_CONNECTED) {
+    connectMQTT();
+  }
+}
+
+// ===================================================
+// LOOP
+// ===================================================
+void loop() {
+  unsigned long now = millis();
+
+  if (now - lastWiFiCheck >= WIFI_CHECK_INTERVAL) {
+    lastWiFiCheck = now;
+
+    if (WiFi.status() != WL_CONNECTED) {
+      connectWiFiNonBlocking();
+    } else {
+      if (!firebaseReady) {
+        setupFirebase();
+      }
+    }
+  }
+
+  if (WiFi.status() == WL_CONNECTED) {
+    if (now - lastMqttCheck >= MQTT_CHECK_INTERVAL) {
+      lastMqttCheck = now;
+
+      if (!client.connected()) {
+        connectMQTT();
+      }
+    }
+
+    client.loop();
+  }
+
+  if (now - lastControlCheck >= CONTROL_INTERVAL) {
+    lastControlCheck = now;
+    readSensors();
+    controlActuators();
+  }
+
+  if (now - lastSensorPublish >= SENSOR_INTERVAL) {
+    lastSensorPublish = now;
+
+    if (WiFi.status() == WL_CONNECTED && client.connected()) {
+      publishSensors();
+    }
+
+    if (WiFi.status() == WL_CONNECTED && Firebase.ready() && firebaseReady) {
+      saveSensorHistoryToFirebase();
+      saveLatestSensorToFirebase();
+    }
+  }
+}
+
+// ===================================================
+// WIFI NON BLOCKING
+// ===================================================
+void connectWiFiNonBlocking() {
+  if (WiFi.status() == WL_CONNECTED) return;
+
+  Serial.println("Connecting WiFi...");
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+
+  unsigned long startAttempt = millis();
+
+  while (WiFi.status() != WL_CONNECTED && millis() - startAttempt < 8000) {
+    delay(300);
+    Serial.print(".");
+  }
+
+  Serial.println();
+
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("WiFi Connected");
+    Serial.println(WiFi.localIP());
+    configTime(gmtOffset_sec, daylightOffset_sec, ntpServer);
+  } else {
+    Serial.println("WiFi belum terhubung, sistem tetap jalan offline pakai setting lokal");
+  }
+}
+
+// ===================================================
+// FIREBASE SETUP
+// ===================================================
+void setupFirebase() {
+  if (firebaseReady) return;
+  if (WiFi.status() != WL_CONNECTED) return;
+
+  config.api_key = FIREBASE_API_KEY;
+  config.database_url = FIREBASE_DATABASE_URL;
+
+  if (Firebase.signUp(&config, &auth, "", "")) {
+    Serial.println("Firebase anonymous sign up berhasil");
+    firebaseReady = true;
+  } else {
+    Serial.print("Firebase sign up gagal: ");
+    Serial.println(config.signer.signupError.message.c_str());
+    firebaseReady = false;
+  }
+
+  config.token_status_callback = tokenStatusCallback;
+
+  Firebase.begin(&config, &auth);
+  Firebase.reconnectWiFi(true);
+}
+
+// ===================================================
+// PREFERENCES - SAVE SETTINGS
+// ===================================================
+void saveSettingsToMemory() {
+  prefs.begin("greenhouse", false);
+
+  prefs.putBool("power", powerSystem);
+  prefs.putString("mode", mode);
+
+  prefs.putInt("startTanah", startTanah);
+  prefs.putInt("stopTanah", stopTanah);
+
+  prefs.putInt("startSuhu", startSuhu);
+  prefs.putInt("stopSuhu", stopSuhu);
+
+  prefs.putInt("startLux", startLux);
+  prefs.putInt("stopLux", stopLux);
+
+  prefs.putBool("mPompa", manualPompa);
+  prefs.putBool("mKipas", manualKipas);
+  prefs.putBool("mKipas2", manualKipas2);
+  prefs.putBool("mLampu", manualLampu);
+
+  prefs.end();
+
+  Serial.println("Setting berhasil disimpan ke memori ESP32");
+}
+
+// ===================================================
+// PREFERENCES - LOAD SETTINGS
+// ===================================================
+void loadSettingsFromMemory() {
+  prefs.begin("greenhouse", true);
+
+  powerSystem = prefs.getBool("power", true);
+  mode = prefs.getString("mode", "Otomatis");
+
+  startTanah = prefs.getInt("startTanah", 20);
+  stopTanah = prefs.getInt("stopTanah", 60);
+
+  startSuhu = prefs.getInt("startSuhu", 25);
+  stopSuhu = prefs.getInt("stopSuhu", 20);
+
+  startLux = prefs.getInt("startLux", 1020);
+  stopLux = prefs.getInt("stopLux", 6098);
+
+  manualPompa = prefs.getBool("mPompa", false);
+  manualKipas = prefs.getBool("mKipas", false);
+  manualKipas2 = prefs.getBool("mKipas2", manualKipas);
+  manualLampu = prefs.getBool("mLampu", false);
+
+  prefs.end();
+
+  Serial.println("Setting terakhir dibaca dari memori ESP32");
+  Serial.print("Power: ");
+  Serial.println(powerSystem ? "ON" : "OFF");
+  Serial.print("Mode: ");
+  Serial.println(mode);
+  Serial.print("Start Tanah: ");
+  Serial.println(startTanah);
+  Serial.print("Stop Tanah: ");
+  Serial.println(stopTanah);
+}
+
+// ===================================================
+// PREFERENCES - SAVE SCHEDULES
+// ===================================================
+void saveSchedulesToMemory() {
+  StaticJsonDocument<4096> doc;
+  JsonArray arr = doc.createNestedArray("schedules");
+
+  for (int i = 0; i < scheduleCount; i++) {
+    JsonObject item = arr.createNestedObject();
+
+    item["name"] = schedules[i].name;
+    item["actuator"] = schedules[i].actuator;
+    item["startTime"] = schedules[i].startTime;
+    item["endTime"] = schedules[i].endTime;
+    item["enabled"] = schedules[i].enabled;
+
+    JsonArray days = item.createNestedArray("days");
+    for (int d = 0; d < schedules[i].dayCount; d++) {
+      days.add(schedules[i].days[d]);
+    }
+  }
+
+  String output;
+  serializeJson(doc, output);
+
+  prefs.begin("greenhouse", false);
+  prefs.putString("schedules", output);
+  prefs.end();
+
+  Serial.println("Jadwal berhasil disimpan ke memori ESP32");
+  Serial.println(output);
+}
+
+// ===================================================
+// PREFERENCES - LOAD SCHEDULES
+// ===================================================
+void loadSchedulesFromMemory() {
+  prefs.begin("greenhouse", true);
+  String payload = prefs.getString("schedules", "");
+  prefs.end();
+
+  if (payload.length() == 0) {
+    Serial.println("Belum ada jadwal tersimpan di memori ESP32");
+    scheduleCount = 0;
+    return;
+  }
+
+  StaticJsonDocument<4096> doc;
+  DeserializationError error = deserializeJson(doc, payload);
+
+  if (error) {
+    Serial.println("Gagal membaca jadwal dari memori ESP32");
+    scheduleCount = 0;
+    return;
+  }
+
+  JsonArray arr = doc["schedules"].as<JsonArray>();
+  scheduleCount = 0;
+
+  for (JsonObject item : arr) {
+    if (scheduleCount >= 20) break;
+
+    schedules[scheduleCount].name = item["name"] | "Jadwal";
+    schedules[scheduleCount].actuator = item["actuator"] | "pompa";
+    schedules[scheduleCount].startTime = item["startTime"] | "00:00";
+    schedules[scheduleCount].endTime = item["endTime"] | "00:00";
+    schedules[scheduleCount].enabled = item["enabled"] | false;
+
+    schedules[scheduleCount].dayCount = 0;
+
+    JsonArray days = item["days"].as<JsonArray>();
+    for (int d : days) {
+      if (schedules[scheduleCount].dayCount < 7) {
+        schedules[scheduleCount].days[schedules[scheduleCount].dayCount] = d;
+        schedules[scheduleCount].dayCount++;
+      }
+    }
+
+    scheduleCount++;
+  }
+
+  Serial.print("Jadwal terakhir dibaca dari memori ESP32: ");
+  Serial.println(scheduleCount);
+}
+
+// ===================================================
+// MQTT
+// ===================================================
+void connectMQTT() {
+  if (WiFi.status() != WL_CONNECTED) return;
+
+  if (client.connected()) return;
+
+  Serial.print("Connecting MQTT... ");
+
+  String clientId = "ESP32-Greenhouse-";
+  clientId += String(random(0xffff), HEX);
+
+  if (client.connect(clientId.c_str(), MQTT_USER, MQTT_PASS)) {
+    Serial.println("Connected");
+
+    client.subscribe(TOPIC_SETTINGS);
+    client.subscribe(TOPIC_SCHEDULES);
+
+    Serial.println("Subscribed greenhouse/settings");
+    Serial.println("Subscribed greenhouse/schedules");
+  } else {
+    Serial.print("Failed, rc=");
+    Serial.println(client.state());
+  }
+}
+
+// ===================================================
+// MQTT CALLBACK
+// ===================================================
+void callback(char* topic, byte* payload, unsigned int length) {
+  String message;
+
+  for (unsigned int i = 0; i < length; i++) {
+    message += (char)payload[i];
+  }
+
+  Serial.println();
+  Serial.print("Topic: ");
+  Serial.println(topic);
+  Serial.print("Payload: ");
+  Serial.println(message);
+
+  if (String(topic) == TOPIC_SETTINGS) {
+    parseSettings(message);
+  }
+
+  if (String(topic) == TOPIC_SCHEDULES) {
+    parseSchedules(message);
+  }
+}
+
+// ===================================================
+// PARSE SETTINGS
+// ===================================================
+void parseSettings(String payload) {
+  StaticJsonDocument<512> doc;
+  DeserializationError error = deserializeJson(doc, payload);
+
+  if (error) {
+    Serial.println("Settings JSON error");
+    return;
+  }
+
+  powerSystem = doc["power"] | true;
+  mode = doc["mode"] | "Otomatis";
+
+  startTanah = doc["start_tanah"] | 20;
+  stopTanah = doc["stop_tanah"] | 60;
+
+  startSuhu = doc["start_suhu"] | 25;
+  stopSuhu = doc["stop_suhu"] | 20;
+
+  startLux = doc["start_lux"] | 1020;
+  stopLux = doc["stop_lux"] | 6098;
+
+  manualPompa = doc["pompa"] | false;
+  manualKipas = doc["kipas"] | false;
+  manualKipas2 = doc["kipas2"] | manualKipas;
+  manualLampu = doc["lampu"] | false;
+
+  Serial.println("Settings updated from MQTT");
+
+  saveSettingsToMemory();
+
+  if (WiFi.status() == WL_CONNECTED && Firebase.ready() && firebaseReady) {
+    saveSettingsToFirebase();
+  }
+}
+
+// ===================================================
+// PARSE SCHEDULES
+// ===================================================
+void parseSchedules(String payload) {
+  StaticJsonDocument<4096> doc;
+  DeserializationError error = deserializeJson(doc, payload);
+
+  if (error) {
+    Serial.println("Schedules JSON error");
+    return;
+  }
+
+  JsonArray arr = doc["schedules"].as<JsonArray>();
+
+  scheduleCount = 0;
+
+  for (JsonObject item : arr) {
+    if (scheduleCount >= 20) break;
+
+    schedules[scheduleCount].name = item["name"] | "Jadwal";
+    schedules[scheduleCount].actuator = item["actuator"] | "pompa";
+    schedules[scheduleCount].startTime = item["startTime"] | "00:00";
+    schedules[scheduleCount].endTime = item["endTime"] | "00:00";
+    schedules[scheduleCount].enabled = item["enabled"] | false;
+
+    schedules[scheduleCount].dayCount = 0;
+
+    JsonArray days = item["days"].as<JsonArray>();
+    for (int d : days) {
+      if (schedules[scheduleCount].dayCount < 7) {
+        schedules[scheduleCount].days[schedules[scheduleCount].dayCount] = d;
+        schedules[scheduleCount].dayCount++;
+      }
+    }
+
+    scheduleCount++;
+  }
+
+  Serial.print("Schedules loaded from MQTT: ");
+  Serial.println(scheduleCount);
+
+  saveSchedulesToMemory();
+
+  if (WiFi.status() == WL_CONNECTED && Firebase.ready() && firebaseReady) {
+    saveSchedulesToFirebase();
+  }
+}
+
+// ===================================================
+// READ SENSOR
+// ===================================================
+void readSensors() {
+  suhu = dht.readTemperature();
+  lembab = dht.readHumidity();
+
+  if (isnan(suhu)) suhu = 0;
+  if (isnan(lembab)) lembab = 0;
+
+  int soilRaw1 = analogRead(SOIL_PIN_1);
+  int soilRaw2 = analogRead(SOIL_PIN_2);
+
+  tanahPercent1 = map(soilRaw1, 4095, 0, 0, 100);
+  tanahPercent2 = map(soilRaw2, 4095, 0, 0, 100);
+
+  tanahPercent1 = constrain(tanahPercent1, 0, 100);
+  tanahPercent2 = constrain(tanahPercent2, 0, 100);
+
+  tanahPercent = (tanahPercent1 + tanahPercent2) / 2;
+
+  cahayaValue = analogRead(LDR_PIN);
+  tinggiAir = readUltrasonic();
+}
+
+float readUltrasonic() {
+  digitalWrite(TRIG_PIN, LOW);
+  delayMicroseconds(2);
+
+  digitalWrite(TRIG_PIN, HIGH);
+  delayMicroseconds(10);
+
+  digitalWrite(TRIG_PIN, LOW);
+
+  long duration = pulseIn(ECHO_PIN, HIGH, 30000);
+
+  if (duration == 0) return 0;
+
+  float distance = duration * 0.034 / 2;
+  return distance;
+}
+
+// ===================================================
+// CONTROL ACTUATORS
+// ===================================================
+void controlActuators() {
+  if (!powerSystem) {
+    setActuator(false, false, false, false);
+    return;
+  }
+
+  if (mode == "Manual") {
+    setActuator(manualPompa, manualKipas, manualKipas2, manualLampu);
+  }
+
+  else if (mode == "Otomatis") {
+    bool pompa = pompaStatus;
+    bool kipas = kipasStatus;
+    bool kipas2 = kipas2Status;
+    bool lampu = lampuStatus;
+
+    if (tanahPercent <= startTanah) {
+      pompa = true;
+    }
+
+    if (tanahPercent >= stopTanah) {
+      pompa = false;
+    }
+
+    if (suhu >= startSuhu) {
+      kipas = true;
+      kipas2 = true;
+    }
+
+    if (suhu <= stopSuhu) {
+      kipas = false;
+      kipas2 = false;
+    }
+
+    if (cahayaValue <= startLux) {
+      lampu = true;
+    }
+
+    if (cahayaValue >= stopLux) {
+      lampu = false;
+    }
+
+    setActuator(pompa, kipas, kipas2, lampu);
+  }
+
+  else if (mode == "Penjadwalan") {
+    bool pompa = isScheduleActive("pompa");
+    bool kipas = isScheduleActive("kipas");
+    bool kipas2 = isScheduleActive("kipas2");
+    bool lampu = isScheduleActive("lampu");
+
+    if (kipas) {
+      kipas2 = true;
+    }
+
+    setActuator(pompa, kipas, kipas2, lampu);
+  }
+
+  else {
+    setActuator(false, false, false, false);
+  }
+}
+
+// ===================================================
+// SET RELAY + HISTORY
+// ===================================================
+void setActuator(bool pompa, bool kipas, bool kipas2, bool lampu) {
+  if (pompa != pompaStatus) {
+    publishActuatorHistory("Pompa Air", pompa);
+    saveActuatorHistoryToFirebase("Pompa Air", pompa);
+  }
+
+  if (kipas != kipasStatus) {
+    publishActuatorHistory("Kipas IN", kipas);
+    saveActuatorHistoryToFirebase("Kipas IN", kipas);
+  }
+
+  if (kipas2 != kipas2Status) {
+    publishActuatorHistory("Kipas OUT", kipas2);
+    saveActuatorHistoryToFirebase("Kipas OUT", kipas2);
+  }
+
+  if (lampu != lampuStatus) {
+    publishActuatorHistory("Lampu", lampu);
+    saveActuatorHistoryToFirebase("Lampu", lampu);
+  }
+
+  pompaStatus = pompa;
+  kipasStatus = kipas;
+  kipas2Status = kipas2;
+  lampuStatus = lampu;
+
+  digitalWrite(RELAY_POMPA, pompa ? RELAY_ON : RELAY_OFF);
+  digitalWrite(RELAY_KIPAS, kipas ? RELAY_ON : RELAY_OFF);
+  digitalWrite(RELAY_KIPAS2, kipas2 ? RELAY_ON : RELAY_OFF);
+  digitalWrite(RELAY_LAMPU, lampu ? RELAY_ON : RELAY_OFF);
+
+  saveLatestActuatorToFirebase();
+}
+
+// ===================================================
+// PUBLISH ACTUATOR HISTORY TO MQTT
+// ===================================================
+void publishActuatorHistory(String actuator, bool status) {
+  if (WiFi.status() != WL_CONNECTED || !client.connected()) return;
+
+  StaticJsonDocument<384> doc;
+
+  doc["actuator"] = actuator;
+  doc["aktuator"] = actuator;
+  doc["status"] = status ? "ON" : "OFF";
+  doc["mode"] = mode;
+  doc["sumber"] = "ESP32";
+  doc["source"] = "ESP32";
+  doc["tanggal"] = getTanggal();
+  doc["waktu"] = getWaktu();
+
+  char buffer[384];
+  size_t len = serializeJson(doc, buffer);
+
+  bool ok = client.publish(TOPIC_ACTUATOR_HISTORY, buffer, len);
+
+  Serial.print("Actuator History MQTT: ");
+  Serial.println(buffer);
+
+  if (ok) {
+    Serial.println("History MQTT terkirim");
+  } else {
+    Serial.println("History MQTT GAGAL terkirim");
+  }
+}
+
+// ===================================================
+// PUBLISH SENSOR TO MQTT
+// ===================================================
+void publishSensors() {
+  StaticJsonDocument<512> doc;
+
+  doc["tanah1"] = tanahPercent1;
+  doc["tanah2"] = tanahPercent2;
+  doc["tanah"] = tanahPercent;
+
+  doc["suhu"] = suhu;
+  doc["lembab"] = lembab;
+  doc["cahaya"] = cahayaValue;
+  doc["air"] = tinggiAir;
+
+  doc["power"] = powerSystem;
+  doc["mode"] = mode;
+
+  doc["pompa"] = pompaStatus;
+  doc["kipas"] = kipasStatus;
+  doc["kipas2"] = kipas2Status;
+  doc["lampu"] = lampuStatus;
+
+  char buffer[512];
+  serializeJson(doc, buffer);
+
+  client.publish(TOPIC_SENSOR, buffer);
+
+  Serial.print("Publish sensor MQTT: ");
+  Serial.println(buffer);
+}
+
+// ===================================================
+// FIREBASE SENSOR HISTORY
+// ===================================================
+void saveSensorHistoryToFirebase() {
+  if (!Firebase.ready() || !firebaseReady) return;
+
+  FirebaseJson json;
+
+  json.set("tanah1", tanahPercent1);
+  json.set("tanah2", tanahPercent2);
+  json.set("tanah", tanahPercent);
+
+  json.set("suhu", suhu);
+  json.set("lembab", lembab);
+  json.set("cahaya", cahayaValue);
+  json.set("air", tinggiAir);
+
+  json.set("power", powerSystem);
+  json.set("mode", mode);
+
+  json.set("pompa", pompaStatus);
+  json.set("kipas", kipasStatus);
+  json.set("kipas2", kipas2Status);
+  json.set("lampu", lampuStatus);
+
+  json.set("tanggal", getTanggal());
+  json.set("waktu", getWaktu());
+  json.set("timestamp", getUnixTimestamp());
+
+  if (Firebase.RTDB.pushJSON(&fbdo, "/sensor_history", &json)) {
+    Serial.println("Firebase sensor_history tersimpan");
+  } else {
+    Serial.print("Firebase sensor_history gagal: ");
+    Serial.println(fbdo.errorReason());
+  }
+}
+
+// ===================================================
+// FIREBASE ACTUATOR HISTORY
+// ===================================================
+void saveActuatorHistoryToFirebase(String actuator, bool status) {
+  if (!Firebase.ready() || !firebaseReady) return;
+
+  FirebaseJson json;
+
+  json.set("actuator", actuator);
+  json.set("aktuator", actuator);
+  json.set("status", status ? "ON" : "OFF");
+  json.set("mode", mode);
+  json.set("sumber", "ESP32");
+  json.set("source", "ESP32");
+
+  json.set("tanggal", getTanggal());
+  json.set("waktu", getWaktu());
+  json.set("timestamp", getUnixTimestamp());
+
+  if (Firebase.RTDB.pushJSON(&fbdo, "/actuator_history", &json)) {
+    Serial.println("Firebase actuator_history tersimpan");
+  } else {
+    Serial.print("Firebase actuator_history gagal: ");
+    Serial.println(fbdo.errorReason());
+  }
+}
+
+// ===================================================
+// FIREBASE LATEST SENSOR
+// ===================================================
+void saveLatestSensorToFirebase() {
+  if (!Firebase.ready() || !firebaseReady) return;
+
+  FirebaseJson json;
+
+  json.set("tanah1", tanahPercent1);
+  json.set("tanah2", tanahPercent2);
+  json.set("tanah", tanahPercent);
+
+  json.set("suhu", suhu);
+  json.set("lembab", lembab);
+  json.set("cahaya", cahayaValue);
+  json.set("air", tinggiAir);
+
+  json.set("power", powerSystem);
+  json.set("mode", mode);
+
+  json.set("tanggal", getTanggal());
+  json.set("waktu", getWaktu());
+  json.set("timestamp", getUnixTimestamp());
+
+  if (Firebase.RTDB.setJSON(&fbdo, "/greenhouse_data/sensor", &json)) {
+    Serial.println("Firebase latest sensor update");
+  } else {
+    Serial.print("Firebase latest sensor gagal: ");
+    Serial.println(fbdo.errorReason());
+  }
+}
+
+// ===================================================
+// FIREBASE LATEST ACTUATOR
+// ===================================================
+void saveLatestActuatorToFirebase() {
+  if (!Firebase.ready() || !firebaseReady) return;
+
+  FirebaseJson json;
+
+  json.set("pompa", pompaStatus);
+  json.set("kipas", kipasStatus);
+  json.set("kipas2", kipas2Status);
+  json.set("lampu", lampuStatus);
+
+  json.set("mode", mode);
+  json.set("power", powerSystem);
+
+  json.set("tanggal", getTanggal());
+  json.set("waktu", getWaktu());
+  json.set("timestamp", getUnixTimestamp());
+
+  if (Firebase.RTDB.setJSON(&fbdo, "/greenhouse_data/actuator", &json)) {
+    Serial.println("Firebase latest actuator update");
+  } else {
+    Serial.print("Firebase latest actuator gagal: ");
+    Serial.println(fbdo.errorReason());
+  }
+}
+
+// ===================================================
+// FIREBASE SETTINGS
+// ===================================================
+void saveSettingsToFirebase() {
+  if (!Firebase.ready() || !firebaseReady) return;
+
+  FirebaseJson json;
+
+  json.set("power", powerSystem);
+  json.set("mode", mode);
+
+  json.set("start_tanah", startTanah);
+  json.set("stop_tanah", stopTanah);
+
+  json.set("start_suhu", startSuhu);
+  json.set("stop_suhu", stopSuhu);
+
+  json.set("start_lux", startLux);
+  json.set("stop_lux", stopLux);
+
+  json.set("pompa", manualPompa);
+  json.set("kipas", manualKipas);
+  json.set("kipas2", manualKipas2);
+  json.set("lampu", manualLampu);
+
+  json.set("tanggal", getTanggal());
+  json.set("waktu", getWaktu());
+  json.set("timestamp", getUnixTimestamp());
+
+  if (Firebase.RTDB.setJSON(&fbdo, "/greenhouse_data/settings", &json)) {
+    Serial.println("Firebase settings update");
+  } else {
+    Serial.print("Firebase settings gagal: ");
+    Serial.println(fbdo.errorReason());
+  }
+}
+
+// ===================================================
+// FIREBASE SCHEDULES
+// ===================================================
+void saveSchedulesToFirebase() {
+  if (!Firebase.ready() || !firebaseReady) return;
+
+  FirebaseJson json;
+  FirebaseJsonArray arr;
+
+  for (int i = 0; i < scheduleCount; i++) {
+    FirebaseJson item;
+    FirebaseJsonArray daysArr;
+
+    item.set("name", schedules[i].name);
+    item.set("actuator", schedules[i].actuator);
+    item.set("startTime", schedules[i].startTime);
+    item.set("endTime", schedules[i].endTime);
+    item.set("enabled", schedules[i].enabled);
+
+    for (int d = 0; d < schedules[i].dayCount; d++) {
+      daysArr.add(schedules[i].days[d]);
+    }
+
+    item.set("days", daysArr);
+    arr.add(item);
+  }
+
+  json.set("schedules", arr);
+  json.set("tanggal", getTanggal());
+  json.set("waktu", getWaktu());
+  json.set("timestamp", getUnixTimestamp());
+
+  if (Firebase.RTDB.setJSON(&fbdo, "/greenhouse_data/schedules", &json)) {
+    Serial.println("Firebase schedules update");
+  } else {
+    Serial.print("Firebase schedules gagal: ");
+    Serial.println(fbdo.errorReason());
+  }
+}
+
+// ===================================================
+// SCHEDULE LOGIC
+// ===================================================
+bool isScheduleActive(String actuator) {
+  struct tm timeinfo;
+
+  if (!getLocalTime(&timeinfo)) {
+    Serial.println("NTP time not ready. Jadwal butuh internet/RTC setelah restart.");
+    return false;
+  }
+
+  int currentMinute = timeinfo.tm_hour * 60 + timeinfo.tm_min;
+
+  int today = timeinfo.tm_wday;
+  if (today == 0) {
+    today = 7;
+  }
+
+  for (int i = 0; i < scheduleCount; i++) {
+    if (!schedules[i].enabled) continue;
+    if (schedules[i].actuator != actuator) continue;
+    if (!isTodayActive(schedules[i], today)) continue;
+
+    int start = timeToMinute(schedules[i].startTime);
+    int end = timeToMinute(schedules[i].endTime);
+
+    if (start <= end) {
+      if (currentMinute >= start && currentMinute < end) {
+        return true;
+      }
+    } else {
+      if (currentMinute >= start || currentMinute < end) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+bool isTodayActive(ScheduleItem item, int today) {
+  for (int i = 0; i < item.dayCount; i++) {
+    if (item.days[i] == today) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+int timeToMinute(String timeStr) {
+  int separator = timeStr.indexOf(':');
+
+  if (separator < 0) return 0;
+
+  int hour = timeStr.substring(0, separator).toInt();
+  int minute = timeStr.substring(separator + 1).toInt();
+
+  return hour * 60 + minute;
+}
+
+// ===================================================
+// TIME HELPER
+// ===================================================
+String getTanggal() {
+  struct tm timeinfo;
+
+  if (getLocalTime(&timeinfo)) {
+    char tanggal[20];
+    strftime(tanggal, sizeof(tanggal), "%d-%m-%Y", &timeinfo);
+    return String(tanggal);
+  }
+
+  return "-";
+}
+
+String getWaktu() {
+  struct tm timeinfo;
+
+  if (getLocalTime(&timeinfo)) {
+    char waktu[10];
+    strftime(waktu, sizeof(waktu), "%H:%M", &timeinfo);
+    return String(waktu);
+  }
+
+  return "-";
+}
+
+unsigned long getUnixTimestamp() {
+  time_t now;
+  time(&now);
+
+  if (now > 100000) {
+    return (unsigned long)now;
+  }
+
+  return millis();
+}
