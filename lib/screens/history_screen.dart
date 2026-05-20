@@ -408,56 +408,106 @@ class _SensorTabWidgetState extends State<SensorTabWidget> with AutomaticKeepAli
 }
 
 // ════════════════════════════════════════════════
-//  WIDGET TAB LOG AKTUATOR (FIXED OVERFLOW & WHITESPACE TOLERANT)
+// ════════════════════════════════════════════════
+//  WIDGET TAB LOG AKTUATOR (FIXED MODE + HISTORY)
 // ════════════════════════════════════════════════
 class ActuatorTabWidget extends StatefulWidget {
   final Stream<DatabaseEvent> stream;
   final String targetDateStr;
 
-  const ActuatorTabWidget({Key? key, required this.stream, required this.targetDateStr}) : super(key: key);
+  const ActuatorTabWidget({
+    Key? key,
+    required this.stream,
+    required this.targetDateStr,
+  }) : super(key: key);
 
   @override
   State<ActuatorTabWidget> createState() => _ActuatorTabWidgetState();
 }
 
-class _ActuatorTabWidgetState extends State<ActuatorTabWidget> with AutomaticKeepAliveClientMixin {
+class _ActuatorTabWidgetState extends State<ActuatorTabWidget>
+    with AutomaticKeepAliveClientMixin {
   @override
   bool get wantKeepAlive => true;
 
   @override
   Widget build(BuildContext context) {
     super.build(context);
-    
+
     return StreamBuilder<DatabaseEvent>(
       stream: widget.stream,
       builder: (context, snapshot) {
-        if (snapshot.hasError) return const Center(child: Text('Gagal memuat log aktivitas', style: TextStyle(color: Colors.red)));
-        if (snapshot.connectionState == ConnectionState.waiting) return const Center(child: CircularProgressIndicator(color: Color(0xFF1B4E3B)));
-        if (!snapshot.hasData || snapshot.data?.snapshot.value == null) return _HistoryScreenState.buildEmptyState(widget.targetDateStr);
+        if (snapshot.hasError) {
+          return const Center(
+            child: Text(
+              'Gagal memuat log aktivitas',
+              style: TextStyle(color: Colors.red),
+            ),
+          );
+        }
 
-        final Map<dynamic, dynamic> rawData = snapshot.data!.snapshot.value as Map<dynamic, dynamic>;
-        final sortedKeys = rawData.keys.toList()..sort((a, b) => b.compareTo(a));
+        if (snapshot.connectionState == ConnectionState.waiting) {
+          return const Center(
+            child: CircularProgressIndicator(color: Color(0xFF1B4E3B)),
+          );
+        }
 
-        List<Map<String, dynamic>> logList = [];
+        if (!snapshot.hasData || snapshot.data?.snapshot.value == null) {
+          return _HistoryScreenState.buildEmptyState(widget.targetDateStr);
+        }
+
+        final Map<dynamic, dynamic> rawData =
+            snapshot.data!.snapshot.value as Map<dynamic, dynamic>;
+
+        final sortedKeys = rawData.keys.toList();
+        sortedKeys.sort((a, b) => b.toString().compareTo(a.toString()));
+
+        final List<Map<String, dynamic>> logList = [];
         final String cleanTargetDate = widget.targetDateStr.trim();
 
-        for (var key in sortedKeys) {
+        for (final key in sortedKeys) {
           final data = rawData[key];
           if (data == null) continue;
 
-          String tanggalData = (data['tanggal'] ?? data['tanggal '] ?? '').toString().trim();
+          final String tanggalData =
+              (data['tanggal'] ?? data['tanggal '] ?? '').toString().trim();
 
           if (tanggalData == cleanTargetDate) {
+            final alat = (data['alat'] ??
+                    data['alat '] ??
+                    data['aktuator'] ??
+                    data['actuator'] ??
+                    'Alat Tidak Diketahui')
+                .toString()
+                .trim();
+
+            final status = (data['status'] ?? data['status '] ?? 'UNKNOWN')
+                .toString()
+                .trim();
+
+            final mode = (data['mode'] ?? data['source'] ?? '-')
+                .toString()
+                .trim();
+
             logList.add({
-              'alat': (data['alat'] ?? data['alat '] ?? 'Alat Tidak Diketahui').toString().trim(),
-              'status': (data['status'] ?? data['status '] ?? 'UNKNOWN').toString().trim(),
-              'keterangan': (data['keterangan'] ?? data['keterangan '] ?? '-').toString().trim(),
-              'waktu': (data['waktu'] ?? data['waktu '] ?? '00:00').toString().trim(),
+              'alat': alat,
+              'status': status,
+              'mode': mode,
+              'keterangan': (data['keterangan'] ??
+                      data['keterangan '] ??
+                      '$alat $status melalui mode $mode')
+                  .toString()
+                  .trim(),
+              'waktu': (data['waktu'] ?? data['waktu '] ?? '00:00')
+                  .toString()
+                  .trim(),
             });
           }
         }
 
-        if (logList.isEmpty) return _HistoryScreenState.buildEmptyState(widget.targetDateStr);
+        if (logList.isEmpty) {
+          return _HistoryScreenState.buildEmptyState(widget.targetDateStr);
+        }
 
         return ListView.builder(
           padding: const EdgeInsets.all(20),
@@ -465,12 +515,12 @@ class _ActuatorTabWidgetState extends State<ActuatorTabWidget> with AutomaticKee
           itemCount: logList.length,
           itemBuilder: (context, index) {
             final log = logList[index];
-            final bool isON = log['status'].toString().toUpperCase() == 'ON';
+            final bool isOn = log['status'].toString().toUpperCase() == 'ON';
 
             IconData itemIcon = Icons.device_unknown;
             Color itemColor = Colors.grey;
 
-            String namaAlat = log['alat'].toString().toLowerCase();
+            final String namaAlat = log['alat'].toString().toLowerCase();
             if (namaAlat.contains('pompa')) {
               itemIcon = Icons.water_drop;
               itemColor = Colors.blue;
@@ -489,7 +539,11 @@ class _ActuatorTabWidgetState extends State<ActuatorTabWidget> with AutomaticKee
                 color: Colors.white,
                 borderRadius: BorderRadius.circular(16),
                 boxShadow: [
-                  BoxShadow(color: Colors.black.withOpacity(0.02), blurRadius: 8, offset: const Offset(0, 4))
+                  BoxShadow(
+                    color: Colors.black.withOpacity(0.02),
+                    blurRadius: 8,
+                    offset: const Offset(0, 4),
+                  ),
                 ],
               ),
               child: Row(
@@ -500,42 +554,96 @@ class _ActuatorTabWidgetState extends State<ActuatorTabWidget> with AutomaticKee
                       Container(
                         padding: const EdgeInsets.all(10),
                         decoration: BoxDecoration(
-                          color: isON ? itemColor.withOpacity(0.12) : Colors.grey.shade100,
+                          color: isOn
+                              ? itemColor.withOpacity(0.12)
+                              : Colors.grey.shade100,
                           shape: BoxShape.circle,
                         ),
-                        child: Icon(itemIcon, color: isON ? itemColor : Colors.grey, size: 20),
+                        child: Icon(
+                          itemIcon,
+                          color: isOn ? itemColor : Colors.grey,
+                          size: 20,
+                        ),
                       ),
                       const SizedBox(height: 4),
-                      Text(log['waktu'], style: const TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: Colors.grey))
+                      Text(
+                        log['waktu'],
+                        style: const TextStyle(
+                          fontSize: 10,
+                          fontWeight: FontWeight.bold,
+                          color: Colors.grey,
+                        ),
+                      ),
                     ],
                   ),
                   const SizedBox(width: 16),
-                  
                   Expanded(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
                           children: [
                             Expanded(
                               child: Text(
-                                log['alat'], 
+                                log['alat'],
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14, color: Color(0xFF1B4E3B))
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.bold,
+                                  fontSize: 14,
+                                  color: Color(0xFF1B4E3B),
+                                ),
                               ),
                             ),
-                            const SizedBox(width: 8),
                             Container(
-                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                              decoration: BoxDecoration(color: isON ? Colors.green.withOpacity(0.15) : Colors.red.withOpacity(0.15), borderRadius: BorderRadius.circular(8)),
-                              child: Text(log['status'], style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: isON ? Colors.green : Colors.red)),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 10,
+                                vertical: 4,
+                              ),
+                              decoration: BoxDecoration(
+                                color: isOn
+                                    ? Colors.green.withOpacity(0.10)
+                                    : Colors.red.withOpacity(0.10),
+                                borderRadius: BorderRadius.circular(999),
+                              ),
+                              child: Text(
+                                log['status'].toString().toUpperCase(),
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.bold,
+                                  color: isOn ? Colors.green : Colors.red,
+                                ),
+                              ),
                             ),
                           ],
                         ),
                         const SizedBox(height: 6),
-                        Text(log['keterangan'], style: TextStyle(fontSize: 11, color: Colors.grey.shade600, height: 1.3)),
+                        Text(
+                          log['keterangan'],
+                          style: const TextStyle(
+                            fontSize: 12,
+                            color: Colors.black54,
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 5,
+                          ),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF1B4E3B).withOpacity(0.08),
+                            borderRadius: BorderRadius.circular(999),
+                          ),
+                          child: Text(
+                            'Mode: ${log['mode']}',
+                            style: const TextStyle(
+                              fontSize: 11,
+                              color: Color(0xFF1B4E3B),
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ),
                       ],
                     ),
                   ),
